@@ -20,6 +20,7 @@ function computeTurn(room) {
   const { turnIndex, players } = room;
   const team = (turnIndex % 2 === 0) ? 1 : 2;
   const teamPlayers = players.filter(p => p.team === team);
+  if (teamPlayers.length === 0) return null;
   const teamTurnCount = Math.floor(turnIndex / 2);
   const explainerIdx = teamTurnCount % teamPlayers.length;
   const guesserIdx = (explainerIdx + 1) % teamPlayers.length;
@@ -53,6 +54,10 @@ export function getRoomByCode(code) {
 }
 
 export const getRoom = getRoomByCode;
+
+export function deleteRoom(code) {
+  rooms.delete(code);
+}
 
 export function addPlayer(code, { id, name, sessionId = null }) {
   const room = rooms.get(code);

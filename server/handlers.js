@@ -1,4 +1,4 @@
-import { createRoom, getRoomByCode, addPlayer, removePlayer, setPlayerTeam, startGame, nextTurn, addScore } from './state.js';
+import { createRoom, getRoomByCode, addPlayer, removePlayer, setPlayerTeam, startGame, nextTurn, addScore, deleteRoom } from './state.js';
 import { canStartGame, processGuess, processSkip, checkWin } from './rules.js';
 import { loadCategories, createWordPool } from './words.js';
 
@@ -14,6 +14,46 @@ const STEAL_WINDOW_MS = STEAL_WINDOW_SECONDS * 1000;
 const DISCONNECT_GRACE_MS = 30_000;
 
 export function registerHandlers(io, socket) {
+  function dropRoom(code) {
+    clearRoomTimer(code);
+    roomWordPools.delete(code);
+    deleteRoom(code);
+  }
+
+  function guardTimer(code, fn) {
+    return () => {
+      try {
+        fn();
+      } catch (error) {
+        console.error(`room ${code} closed after a timer error`, error);
+        dropRoom(code);
+        io.to(code).emit('error', { message: 'Комната закрыта из-за ошибки, создайте новую' });
+      }
+    };
+  }
+
+  function on(event, fn) {
+    socket.on(event, (...args) => {
+      try {
+        fn(...args);
+      } catch (error) {
+        console.error(`room ${playerRooms.get(socket.id) ?? '-'}: ${event} failed`, error);
+      }
+    });
+  }
+
+  function settleAfterLeave(code) {
+    const room = getRoomByCode(code);
+    if (!room) return;
+    if (room.players.length === 0) return dropRoom(code);
+    if (!['playing', 'steal_window', 'round_pause'].includes(room.phase)) return;
+
+    const count = (team) => room.players.filter(p => p.team === team).length;
+    if (count(1) > 0 && count(2) > 0) return;
+    const leader = room.scores[2] > room.scores[1] ? 2 : 1;
+    endGame(io, code, count(1) ? 1 : count(2) ? 2 : leader);
+  }
+
   function getTurnId(room) {
     return room.turnIndex + 1;
   }
@@ -73,7 +113,7 @@ export function registerHandlers(io, socket) {
       turnId: getTurnId(room)
     });
 
-    const pauseTimer = setTimeout(() => {
+    const pauseTimer = setTimeout(guardTimer(code, () => {
       const activeRoom = getRoomByCode(code);
       if (!activeRoom || activeRoom.phase !== 'round_pause') return;
       activeRoom.phase = 'playing';
@@ -82,7 +122,7 @@ export function registerHandlers(io, socket) {
       emitGameStarted(code);
       sendWord(code, turnInfo.explainerId);
       startTimer(io, code);
-    }, ROUND_PAUSE_MS);
+    }), ROUND_PAUSE_MS);
 
     roomTimers.set(code, pauseTimer);
   }
@@ -96,11 +136,11 @@ export function registerHandlers(io, socket) {
     });
   }
 
-  socket.on('get-categories', (callback) => {
+  on('get-categories', (callback) => {
     callback(loadCategories());
   });
 
-  socket.on('create-room', ({ categories, targetScore, roundTime }) => {
+  on('create-room', ({ categories, targetScore, roundTime }) => {
     const code = createRoom({
       hostId: socket.id,
       categories,
@@ -113,7 +153,7 @@ export function registerHandlers(io, socket) {
     socket.emit('room-created', { code });
   });
 
-  socket.on('join-room', ({ code, playerName, playerSessionId }) => {
+  on('join-room', ({ code, playerName, playerSessionId }) => {
     const room = getRoomByCode(code);
     if (!room) return socket.emit('error', { message: 'Room not found' });
 
@@ -209,7 +249,7 @@ export function registerHandlers(io, socket) {
     emitLobbyState(code);
   });
 
-  socket.on('switch-team', ({ playerId, team }) => {
+  on('switch-team', ({ playerId, team }) => {
     const code = playerRooms.get(socket.id);
     const room = getRoomByCode(code);
     if (!room || room.hostId !== socket.id) return;
@@ -217,7 +257,7 @@ export function registerHandlers(io, socket) {
     emitLobbyState(code);
   });
 
-  socket.on('start-game', () => {
+  on('start-game', () => {
     const code = playerRooms.get(socket.id);
     const room = getRoomByCode(code);
     if (!room) return;
@@ -232,10 +272,10 @@ export function registerHandlers(io, socket) {
     startTimer(io, code);
   });
 
-  socket.on('guess', () => {
+  on('guess', () => {
     const code = playerRooms.get(socket.id);
     const room = getRoomByCode(code);
-    if (room.phase !== 'playing') return;
+    if (!room || room.phase !== 'playing') return;
     if (room.currentTurn.guesserId !== socket.id) return;
 
     const { delta, result } = processGuess();
@@ -250,10 +290,10 @@ export function registerHandlers(io, socket) {
     sendWord(code, room.currentTurn.explainerId);
   });
 
-  socket.on('skip', () => {
+  on('skip', () => {
     const code = playerRooms.get(socket.id);
     const room = getRoomByCode(code);
-    if (room.phase !== 'playing') return;
+    if (!room || room.phase !== 'playing') return;
     if (room.currentTurn.guesserId !== socket.id) return;
 
     const { delta, result } = processSkip();
@@ -264,7 +304,7 @@ export function registerHandlers(io, socket) {
     sendWord(code, room.currentTurn.explainerId);
   });
 
-  socket.on('steal-word', () => {
+  on('steal-word', () => {
     const code = playerRooms.get(socket.id);
     const room = getRoomByCode(code);
     if (!room || room.phase !== 'steal_window' || !room.currentTurn) return;
@@ -284,7 +324,7 @@ export function registerHandlers(io, socket) {
     scheduleRoundPause(code);
   });
 
-  socket.on('disconnect', () => {
+  on('disconnect', () => {
     const code = playerRooms.get(socket.id);
     if (!code) return;
     const room = getRoomByCode(code);
@@ -305,7 +345,7 @@ export function registerHandlers(io, socket) {
     playerRooms.delete(socket.id);
     emitLobbyState(code);
 
-    const timerId = setTimeout(() => {
+    const timerId = setTimeout(guardTimer(code, () => {
       disconnectTimers.delete(key);
       const currentRoom = getRoomByCode(code);
       if (!currentRoom) return;
@@ -316,8 +356,9 @@ export function registerHandlers(io, socket) {
       if (p) {
         removePlayer(code, p.id);
         emitLobbyState(code);
+        settleAfterLeave(code);
       }
-    }, DISCONNECT_GRACE_MS);
+    }), DISCONNECT_GRACE_MS);
 
     disconnectTimers.set(key, { timerId, socketId: socket.id });
   });
@@ -332,7 +373,7 @@ export function registerHandlers(io, socket) {
     const room = getRoomByCode(code);
     if (!room || room.phase !== 'playing') return;
     let seconds = room.settings.roundTime;
-    const interval = setInterval(() => {
+    const interval = setInterval(guardTimer(code, () => {
       seconds--;
       io.to(code).emit('tick', { secondsLeft: seconds });
       if (seconds <= 0) {
@@ -353,18 +394,18 @@ export function registerHandlers(io, socket) {
             turnId: getTurnId(current)
           });
 
-          const stealTimer = setTimeout(() => {
+          const stealTimer = setTimeout(guardTimer(code, () => {
             const activeRoom = getRoomByCode(code);
             if (!activeRoom || activeRoom.phase !== 'steal_window') return;
             scheduleRoundPause(code);
-          }, STEAL_WINDOW_MS);
+          }), STEAL_WINDOW_MS);
           roomTimers.set(code, stealTimer);
           return;
         }
 
         scheduleRoundPause(code);
       }
-    }, 1000);
+    }), 1000);
     roomTimers.set(code, interval);
   }
 
